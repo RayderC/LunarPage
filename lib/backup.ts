@@ -1,0 +1,33 @@
+// LunarPage's backups: the database (accounts, books, reading progress, highlights, ratings, shelves). The book
+// files themselves aren't copied; back up the library folder your own way. See lib/backupCore.ts.
+import Database from "better-sqlite3";
+import fs from "fs";
+import path from "path";
+import db, { closeDb, DB_PATH } from "./db";
+import { looksLikeSqlite, type BackupConfig } from "./backupCore";
+
+export const backupConfig: BackupConfig = {
+  app: "lunarpage",
+  dir: process.env.BACKUP_DIR || path.join(path.dirname(DB_PATH), "backups"),
+  dbName: "lunarpage.db",
+  async snapshot(dest) { await db.backup(dest); },
+  validate(file) {
+    if (!looksLikeSqlite(file)) throw new Error("That isn't a LunarPage backup.");
+    const test = new Database(file, { readonly: true, fileMustExist: true });
+    try {
+      if ((test.pragma("quick_check", { simple: true }) as string) !== "ok") throw new Error("That backup is damaged.");
+      const has = test.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'books', 'progress')").all().length;
+      if (has < 3) throw new Error("That isn't a LunarPage backup.");
+      if (!(test.prepare("SELECT COUNT(*) n FROM users WHERE is_admin = 1").get() as { n: number }).n) {
+        throw new Error("That backup has no admin account, so nobody could manage it.");
+      }
+    } finally { test.close(); }
+  },
+  async install(file) {
+    closeDb();
+    const tmp = `${DB_PATH}.restoring`;
+    fs.copyFileSync(file, tmp);
+    for (const ext of ["-wal", "-shm"]) fs.rmSync(DB_PATH + ext, { force: true });
+    fs.renameSync(tmp, DB_PATH);
+  },
+};

@@ -1,0 +1,46 @@
+{
+  "name": "lunarpage",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 7110",
+    "build": "next build",
+    "start": "next start -p 7110",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./tests/register.mjs --test --test-reporter=spec \"tests/**/*.test.mjs\"",
+    "e2e": "node scripts/e2e.mjs",
+    "predev": "node scripts/copy-pdf-worker.mjs",
+    "prebuild": "node scripts/copy-pdf-worker.mjs"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^12.5.0",
+    "cheerio": "^1.0.0",
+    "cookie": "^1.1.1",
+    "iron-session": "^8.0.4",
+    "next": "^16.5.2",
+    "pdfjs-dist": "^6.5.438",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "undici": "^8.14.1",
+    "web-push": "^3.6.7",
+    "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/web-push": "^3.6.4",
+    "@types/yauzl": "^2.10.3",
+    "archiver": "^8.0.0",
+    "eslint": "^9",
+    "eslint-config-next": "^16.5.2",
+    "typescript": "^5"
+  },
+  "overrides": {
+    "css-what": "^8.1.0",
+    "minimatch": "^11.0.13"
+  }
+}
