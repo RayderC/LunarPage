@@ -1,4 +1,4 @@
-// One part (chapter file) of an EPUB, made ready to show inside the app's own page, the way Kavita does it:
+// One part (chapter file) of an EPUB, made ready to show inside the app's own page, the way dedicated readers do it:
 //  - the HTML is re-written from a parsed tree, keeping only harmless elements and attributes (no scripts, no
 //    event handlers, no frames, forms or javascript: links), with picture addresses pointed at /api/read/…/res;
 //  - links inside the book become data-lp-href (the reader follows them itself);

@@ -16,7 +16,6 @@
 - **Edit details** by hand or fill them in from Open Library, including a better cover
 - **Follow authors** and get a push notification when a new book by them arrives
 - **OPDS** for KOReader, Moon+ Reader, Thorium, Panels and others, signed in with a personal key (so Amethyst accounts without a password work too)
-- **Import from Kavita**: reading progress, ratings, want to read, collections and reading lists, into accounts that already exist here (no accounts are made)
 - **Amethyst sign-in**, nightly database backups with restore, update notices, installable as an app
 
 ---
@@ -43,7 +42,6 @@ Open `http://<server>:7110`. The first visit makes the admin account. Accounts a
 | `DATABASE_PATH` | `/config/lunarpage.db` | Covers are kept in `covers/` beside it |
 | `BOOKS_DIRECTORY` | `/EBooks` | The first library. Add more under **Admin → Libraries** |
 | `BOOK_LANGUAGE` | `English` | Search results in this language come first |
-| `KAVITA_DB` | `/kavita/kavita.db` | Kavita's database, for the import. Mount Kavita's config folder read-only |
 | `SESSION_COOKIE_SECURE` | per request | `true` behind HTTPS |
 
 ---

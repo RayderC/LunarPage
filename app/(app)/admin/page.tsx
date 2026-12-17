@@ -9,7 +9,6 @@ import { BackupsCard, SsoSetup, UpdateNotice } from "@/app/components/OpsCards";
 import PushSection from "./PushSection";
 import SourcesSection from "./SourcesSection";
 import LibrariesSection from "./LibrariesSection";
-import KavitaSection from "./KavitaSection";
 import UsersSection, { type AdminUser } from "./UsersSection";
 
 /** One admin page, laid out like NitroLog's and AstroFit's: accounts, then everything else in sections. */
@@ -43,7 +42,6 @@ function Admin() {
       <UsersSection users={users} reload={reload} creating={creating} setCreating={setCreating} />
 
       <LibrariesSection />
-      <KavitaSection />
       <SourcesSection />
       <PushSection prefill={prefill} />
       <SsoSetup appName="LunarPage" />

@@ -11,11 +11,8 @@ services:
       - DATABASE_PATH=/config/lunarpage.db
       - BOOKS_DIRECTORY=/EBooks
       - CONFIG_DIRECTORY=/config
-      # Optional: Kavita's database, to bring reading progress over (Admin → Import from Kavita)
-      # - KAVITA_DB=/kavita/kavita.db
     volumes:
       # Database, covers, backups, session secret
       - ./config:/config
       # Your EPUBs and PDFs (read where they are; new ones go in as Author/Title by Author.epub)
       - ./EBooks:/EBooks
-      # - /path/to/kavita/config:/kavita:ro

@@ -1,7 +1,7 @@
 "use client";
 
 // The PDF reader. PDF.js draws pages on canvases; the file is fetched in ranges, so a big PDF opens without
-// downloading all of it. Two layouts, like Kavita's: one page at a time (tap the sides, swipe, arrow keys or
+// downloading all of it. Two layouts: one page at a time (tap the sides, swipe, arrow keys or
 // the wheel to turn) or all pages in a scrolling column. Position is { page } (0-based).
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";

@@ -1,6 +1,6 @@
 "use client";
 
-// The EPUB reader, laid out like Kavita's: each part of the book (a chapter file) is fetched already cleaned
+// The EPUB reader, laid out like a dedicated reader app: each part of the book (a chapter file) is fetched already cleaned
 // and scoped by the server (/api/read/<id>/part/<n>, see lib/epubPart.ts) and placed straight into this page,
 // so taps, keys, swipes, selection and links all work like the rest of the app.
 // Pages are CSS columns one screen wide, slid sideways; or one long scrolling column.
