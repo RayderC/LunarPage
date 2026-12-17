@@ -1,6 +1,6 @@
-// A file from inside an EPUB (a chapter, its pictures, styles and fonts), for the reader's frame.
-// The frame is sandboxed without scripts, and this answer's own CSP forbids scripts too, so a book can't run
-// code in the app. It may only be framed by the app itself.
+// A file from inside an EPUB (its pictures, styles, fonts and media), for the reader. The chapters themselves
+// come cleaned through /api/read/<id>/part/<n>; anything opened here directly still gets a CSP that forbids
+// scripts, and may only be framed by the app itself.
 import path from "path";
 import { getVerifiedSession } from "@/lib/authServer";
 import { bookFor } from "@/lib/access";

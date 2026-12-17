@@ -1,9 +1,8 @@
 // Search inside an EPUB: ?q=  → up to 200 hits { part, frac, snippet } in reading order.
-import * as cheerio from "cheerio";
 import { getVerifiedSession } from "@/lib/authServer";
 import { bookFor } from "@/lib/access";
 import { readerManifest } from "@/lib/epubCache";
-import { readText } from "@/lib/zip";
+import { cachedPart } from "@/lib/epubPart";
 
 export const runtime = "nodejs";
 
@@ -18,12 +17,9 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const needle = q.toLowerCase();
   const hits: { part: number; frac: number; offset: number; snippet: string }[] = [];
   for (let part = 0; part < m.spine.length && hits.length < 200; part++) {
-    const html = await readText(book.file_path, m.spine[part].href).catch(() => null);
-    if (!html) continue;
-    const $ = cheerio.load(html);
-    $("script, style").remove();
-    // Same text the reader counts offsets in: the body's text content.
-    const text = $("body").text();
+    // The same text the reader counts offsets in.
+    const text = (await cachedPart(book.file_path, book.id, m.spine[part].href).catch(() => null))?.text;
+    if (!text) continue;
     const lower = text.toLowerCase();
     for (let i = lower.indexOf(needle); i >= 0 && hits.length < 200; i = lower.indexOf(needle, i + needle.length)) {
       const a = Math.max(0, i - 60), b = Math.min(text.length, i + needle.length + 60);

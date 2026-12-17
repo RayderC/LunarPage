@@ -1,25 +1,26 @@
 "use client";
 
-// The EPUB reader. Each part of the book (a chapter file) is shown in a sandboxed frame from
-// /api/read/<id>/res/…: no scripts run in it, the app styles it from outside (theme, font, size, margins) and
-// lays it out either as pages (CSS columns, one screen wide, turned by scrolling sideways) or as one long
-// scrolling page. Positions are kept as { part, frac, off }: off is the character offset of the first text on
-// screen, so the place survives a font or window size change; frac is the fallback.
+// The EPUB reader, laid out like Kavita's: each part of the book (a chapter file) is fetched already cleaned
+// and scoped by the server (/api/read/<id>/part/<n>, see lib/epubPart.ts) and placed straight into this page,
+// so taps, keys, swipes, selection and links all work like the rest of the app.
+// Pages are CSS columns one screen wide, slid sideways; or one long scrolling column.
+// Positions are { part, frac, off }: off is the character offset of the first text on screen, so the place
+// survives a font, layout or window size change; frac is the fallback.
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/app/components/Icon";
 import { HL_COLORS, SettingsPanel, THEME_COLORS, fmtLeft, usePrefs, useProgress, type Locator, type Prefs } from "./shared";
 
 interface TocItem { title: string; href: string; part: number; children: TocItem[] }
 interface Manifest { spine: { href: string; linear: boolean }[]; toc: TocItem[]; weights: number[] }
+interface PartData { html: string; css: string; fonts: string; href: string; body: { class: string; style: string; lang: string; dir: string } }
 interface Mark { id: number; kind: "bookmark" | "highlight"; locator: { part: number; frac?: number; off?: number; start?: number; end?: number }; text: string; note: string; color: string; created_at: string }
 interface Hit { part: number; frac: number; offset: number; snippet: string }
-type Pending = { frac?: number; off?: number; end?: boolean; anchor?: string; flash?: [number, number] };
+type Target = { frac?: number; off?: number; end?: boolean; anchor?: string; flash?: [number, number] };
+interface Geo { W: number; H: number; cols: number; colW: number; g: number; m: number; paged: boolean }
+type Pop = { x: number; y: number; start?: number; end?: number; text?: string; markId?: number };
 
-const XHTML = "http://www.w3.org/1999/xhtml";
-const TOP = 34, BOTTOM = 38;
-
-const resUrl = (id: number, href: string) => `/api/read/${id}/res/${href.split("/").map(encodeURIComponent).join("/")}`;
+const XHTML_LINK = "a[data-lp-href], a[data-lp-ext]";
 
 function flatToc(items: TocItem[], depth = 0, out: (TocItem & { depth: number })[] = []) {
   for (const t of items) { out.push({ ...t, depth }); flatToc(t.children, depth + 1, out); }
@@ -28,16 +29,14 @@ function flatToc(items: TocItem[], depth = 0, out: (TocItem & { depth: number })
 
 // ---- text offsets inside a part ------------------------------------------------------------------------
 function textNodes(root: Node): Text[] {
-  const doc = root.ownerDocument ?? (root as Document);
-  const w = doc.createTreeWalker(root, 4 /* SHOW_TEXT */);
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const out: Text[] = [];
   for (let n = w.nextNode(); n; n = w.nextNode()) out.push(n as Text);
   return out;
 }
-/** Characters of text before (node, offset) inside root: the same count as Range.toString(). */
+/** Characters of text before (node, offset) inside root: the same count as the server's part text. */
 function offsetOf(root: Node, node: Node, offset: number): number {
-  const doc = root.ownerDocument ?? (root as Document);
-  const r = doc.createRange();
+  const r = document.createRange();
   r.setStart(root, 0);
   try { r.setEnd(node, offset); } catch { return 0; }
   return r.toString().length;
@@ -47,20 +46,19 @@ function locate(root: Node, off: number): { node: Text; offset: number } | null 
   const nodes = textNodes(root);
   for (const t of nodes) {
     const len = t.data.length;
-    if (n + len >= off && len > 0) return { node: t, offset: Math.max(0, off - n) };
+    if (n + len > off && len > 0) return { node: t, offset: Math.max(0, off - n) };
     n += len;
   }
   const last = nodes[nodes.length - 1];
   return last ? { node: last, offset: last.data.length } : null;
 }
-/** Wraps the text between two offsets in <mark>s (one per text node it crosses). */
-function wrapRange(doc: Document, root: Node, start: number, end: number, color: string, id: number) {
+function wrapRange(root: Node, start: number, end: number, color: string, id: number, cls = "lp-hl") {
   let n = 0;
   const parts: { node: Text; a: number; b: number }[] = [];
   for (const t of textNodes(root)) {
     const len = t.data.length;
     const a = Math.max(start, n), b = Math.min(end, n + len);
-    if (b > a && t.parentElement && !/^(script|style)$/i.test(t.parentElement.localName)) parts.push({ node: t, a: a - n, b: b - n });
+    if (b > a) parts.push({ node: t, a: a - n, b: b - n });
     n += len;
     if (n >= end) break;
   }
@@ -68,16 +66,34 @@ function wrapRange(doc: Document, root: Node, start: number, end: number, color:
     let mid = p.node;
     if (p.a > 0) mid = mid.splitText(p.a);
     if (p.b - p.a < mid.data.length) mid.splitText(p.b - p.a);
-    const m = doc.createElementNS(XHTML, "mark") as HTMLElement;
-    m.setAttribute("class", "lp-hl");
-    m.setAttribute("data-id", String(id));
-    m.setAttribute("style", `background:${HL_COLORS[color] ?? HL_COLORS.yellow};color:inherit`);
+    const m = document.createElement("mark");
+    m.className = cls;
+    m.dataset.id = String(id);
+    if (cls === "lp-hl") m.style.background = HL_COLORS[color] ?? HL_COLORS.yellow;
     mid.parentNode!.insertBefore(m, mid);
     m.appendChild(mid);
   }
 }
+function unwrap(root: ParentNode, sel: string) {
+  root.querySelectorAll(sel).forEach(m => { const p = m.parentNode!; while (m.firstChild) p.insertBefore(m.firstChild, m); p.removeChild(m); p.normalize(); });
+}
+const rectOf = (r: Range) => { const rs = r.getClientRects(); return rs.length ? rs[rs.length - 1] : null; };
 
-function styleFor(p: Prefs, w: number, h: number): string {
+/** The server already cleaned the HTML; this second pass (an inert parse) makes sure nothing can run. */
+function safeNodes(html: string): DocumentFragment {
+  const doc = new DOMParser().parseFromString(`<!doctype html><body>${html}`, "text/html");
+  doc.querySelectorAll("script, iframe, object, embed, form, base, meta, link, style, foreignObject").forEach(e => e.remove());
+  doc.querySelectorAll("*").forEach(el => {
+    for (const a of [...el.attributes]) {
+      if (/^on/i.test(a.name) || (/(^|:)(href|src|action)$/i.test(a.name) && /^\s*(javascript|vbscript|data:text\/html)/i.test(a.value))) el.removeAttribute(a.name);
+    }
+  });
+  const frag = document.createDocumentFragment();
+  for (const n of [...doc.body.childNodes]) frag.appendChild(document.importNode(n, true));
+  return frag;
+}
+
+function userCss(p: Prefs, geo: Geo): string {
   const c = THEME_COLORS[p.theme];
   const dark = p.theme === "dark" || p.theme === "black";
   const fonts: Record<string, string> = {
@@ -85,25 +101,29 @@ function styleFor(p: Prefs, w: number, h: number): string {
     sans: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif",
     mono: "'JetBrains Mono', Consolas, 'SFMono-Regular', monospace",
   };
-  const m = p.margin;
-  const paged = p.layout === "paged";
   return `
-    html { font-size: ${p.fontSize}% !important; background: ${c.bg} !important; color: ${c.fg} !important;
-      -webkit-text-size-adjust: none; text-size-adjust: none; box-sizing: border-box !important;
-      padding: ${TOP}px ${m}px ${BOTTOM}px ${m}px !important; margin: 0 !important;
-      ${paged ? `height: ${h}px !important; width: ${w}px !important; column-width: ${w - 2 * m}px !important; column-gap: ${2 * m}px !important; column-fill: auto !important; overflow: hidden !important;` : "overflow-x: hidden !important;"} }
-    body { margin: 0 !important; padding: 0 !important; background: transparent !important; color: inherit !important;
-      max-width: ${paged ? "none" : "46em"} !important; ${paged ? "" : "margin: 0 auto !important;"} overflow-wrap: break-word; }
-    ${dark ? `body *:not(mark):not(img):not(svg):not(image) { color: inherit !important; background-color: transparent !important; border-color: #444 !important; }` : ""}
-    a, a * { color: ${c.link} !important; }
-    img, svg, video { max-width: 100% !important; ${paged ? `max-height: ${h - TOP - BOTTOM - 8}px !important;` : ""} object-fit: contain; break-inside: avoid; }
-    ${p.font !== "publisher" ? `body, body p, body div, body span, body li, body blockquote, body td, body h1, body h2, body h3, body h4, body h5, body h6 { font-family: ${fonts[p.font]} !important; }` : ""}
-    ${p.lineHeight ? `body p, body li, body div, body blockquote { line-height: ${p.lineHeight} !important; }` : ""}
-    ${p.align === "justify" ? "body p { text-align: justify !important; hyphens: auto; -webkit-hyphens: auto; }" : p.align === "left" ? "body p { text-align: left !important; }" : ""}
-    mark.lp-hl { border-radius: 2px; cursor: pointer; }
-    mark.lp-flash { background: rgba(34, 211, 238, .45) !important; transition: background 1.5s; }
-    ::selection { background: rgba(168, 85, 247, .35); }
+    .lp-book { font-size: ${(16 * p.fontSize) / 100}px !important; color: ${c.fg} !important; line-height: 1.5; text-align: start; overflow-wrap: break-word; -webkit-text-size-adjust: none; text-size-adjust: none; }
+    .lp-book .lp-body { margin: 0 !important; padding: 0 !important; background: transparent !important; color: inherit !important; max-width: none !important; width: auto !important; height: auto !important; }
+    ${dark ? `.lp-book :not(mark):not(img):not(svg):not(image) { color: inherit !important; background-color: transparent !important; border-color: #444 !important; }` : ""}
+    .lp-book a[data-lp-href], .lp-book a[data-lp-ext], .lp-book a[data-lp-href] *, .lp-book a[data-lp-ext] * { color: ${c.link} !important; cursor: pointer; }
+    .lp-book img, .lp-book svg, .lp-book video { max-width: 100% !important; ${geo.paged ? `max-height: ${geo.H - 8}px !important;` : ""} height: auto; object-fit: contain; break-inside: avoid; }
+    .lp-book svg { height: auto; }
+    .lp-book table, .lp-book pre { max-width: 100% !important; }
+    .lp-book pre { white-space: pre-wrap !important; }
+    .lp-book p, .lp-book div, .lp-book li, .lp-book blockquote { orphans: 2; widows: 2; }
+    ${p.font !== "publisher" ? `.lp-book, .lp-book :not(code):not(pre):not(kbd) { font-family: ${fonts[p.font]} !important; }` : ""}
+    ${p.lineHeight ? `.lp-book p, .lp-book li, .lp-book div, .lp-book blockquote, .lp-book span { line-height: ${p.lineHeight} !important; }` : ""}
+    ${p.align === "justify" ? ".lp-book p { text-align: justify !important; hyphens: auto; -webkit-hyphens: auto; }" : p.align === "left" ? ".lp-book p { text-align: left !important; }" : ""}
+    .lp-book mark.lp-hl { color: inherit !important; border-radius: 2px; cursor: pointer; }
+    .lp-book mark.lp-flash { background: rgba(34, 211, 238, .5) !important; color: inherit !important; }
   `;
+}
+
+/** A <style> element of our own in <head>, removed when the reader closes. */
+function headStyle(id: string, css: string) {
+  let el = document.getElementById(id) as HTMLStyleElement | null;
+  if (!el) { el = document.createElement("style"); el.id = id; document.head.appendChild(el); }
+  if (el.textContent !== css) el.textContent = css;
 }
 
 export default function EpubReader({ book, initial }: { book: { id: number; title: string; author: string; words: number }; initial: Locator | null }) {
@@ -112,27 +132,37 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
   const [man, setMan] = useState<Manifest | null>(null);
   const [error, setError] = useState("");
   const [part, setPart] = useState<number>(initial?.part ?? 0);
+  const [data, setData] = useState<PartData | null>(null);
   const [page, setPage] = useState(0);
   const [pages, setPages] = useState(1);
   const [frac, setFrac] = useState(0);
-  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
   const [chrome, setChrome] = useState(true);
   const [panel, setPanel] = useState<null | "nav" | "settings">(null);
   const [navTab, setNavTab] = useState<"toc" | "bookmarks" | "highlights" | "search">("toc");
   const [marks, setMarks] = useState<Mark[]>([]);
   const [hits, setHits] = useState<Hit[] | null>(null);
   const [query, setQuery] = useState("");
-  const [pop, setPop] = useState<null | { x: number; y: number; start?: number; end?: number; text?: string; markId?: number }>(null);
+  const [pop, setPop] = useState<Pop | null>(null);
+  const [note, setNote] = useState("");
   const [toast, setToast] = useState("");
   const [loading, setLoading] = useState(true);
+  const [full, setFull] = useState(false);
 
-  const frame = useRef<HTMLIFrameElement>(null);
-  const stage = useRef<HTMLDivElement>(null);
-  const pending = useRef<Pending | null>(initial ? { off: initial.off, frac: initial.frac } : null);
-  // Latest values for listeners inside the frame, which are set up once per page load.
-  const st = useRef({ part, page, pages, prefs, size, chrome, man, marks });
-  st.current = { part, page, pages, prefs, size, chrome, man, marks };
+  const view = useRef<HTMLDivElement>(null);
+  const bookEl = useRef<HTMLDivElement>(null);
+  const geo = useRef<Geo | null>(null);
+  const cache = useRef(new Map<number, Promise<PartData>>());
+  // Where to go once the part is laid out, and the place to keep on re-layout.
+  const pending = useRef<Target | null>(initial ? { off: initial.off, frac: initial.frac } : null);
+  const anchor = useRef<Target>({ frac: 0 });
+  const swiped = useRef(0);
+  const st = useRef({ part, page, pages, prefs, man, marks, panel, chrome, loading });
+  // Kept current after every render, for handlers and effects (not read while rendering).
+  useLayoutEffect(() => { st.current = { part, page, pages, prefs, man, marks, panel, chrome, loading }; });
 
+  const body = () => bookEl.current?.querySelector<HTMLElement>(".lp-body") ?? null;
+
+  // ---- loading -----------------------------------------------------------------------------------------
   useEffect(() => {
     fetch(`/api/read/${book.id}/manifest`).then(async r => {
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || "This book couldn't be opened");
@@ -142,278 +172,393 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
       setPart(p => Math.min(Math.max(0, p), m.spine.length - 1));
     }).catch(e => setError(e.message));
     fetch(`/api/books/${book.id}/marks`).then(r => (r.ok ? r.json() : [])).then(setMarks).catch(() => {});
+    return () => { document.getElementById("lp-book-css")?.remove(); document.getElementById("lp-fonts")?.remove(); document.getElementById("lp-user-css")?.remove(); };
+  }, [book.id]);
+
+  const fetchPart = useCallback((n: number): Promise<PartData> => {
+    let p = cache.current.get(n);
+    if (!p) {
+      p = fetch(`/api/read/${book.id}/part/${n}`).then(async r => {
+        if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || "This part couldn't be opened");
+        return r.json();
+      });
+      p.catch(() => cache.current.delete(n));
+      cache.current.set(n, p);
+    }
+    return p;
   }, [book.id]);
 
   useEffect(() => {
-    const el = stage.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => setSize({ w: el.clientWidth, h: el.clientHeight }));
-    ro.observe(el);
-    return () => ro.disconnect();
+    if (!man) return;
+    let gone = false;
+    setLoading(true);
+    fetchPart(part).then(d => {
+      if (gone) return;
+      setData(d);
+      // The next part is usually wanted soon.
+      if (part + 1 < man.spine.length) fetchPart(part + 1).catch(() => {});
+    }).catch(e => { if (!gone) setError(e.message); });
+    return () => { gone = true; };
+  }, [man, part, fetchPart]);
+
+  // ---- layout ------------------------------------------------------------------------------------------
+  const measure = useCallback((): Geo | null => {
+    const v = view.current;
+    if (!v) return null;
+    const p = st.current.prefs;
+    const W = v.clientWidth, H = v.clientHeight;
+    const paged = p.layout !== "scroll";
+    const cols = p.layout === "two" && W >= 900 ? 2 : 1;
+    let m = Math.max(12, Math.min(p.margin, Math.floor(W / 8)));
+    // Lines no longer than about 70 characters: wide windows get wider margins (each page of two, too).
+    const maxCol = Math.round(38 * (16 * p.fontSize) / 100);
+    if (paged) m = Math.max(m, Math.floor((W - cols * maxCol) / (2 * cols)));
+    const g = 2 * m;
+    return { W, H, cols, colW: (W - 2 * m - (cols - 1) * g) / cols, g, m, paged };
   }, []);
-
-  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2200); return () => clearTimeout(t); }, [toast]);
-
-  const doc = () => frame.current?.contentDocument ?? null;
-  const scroller = () => doc()?.scrollingElement as HTMLElement | null;
-  const total = useMemo(() => (man ? man.weights.reduce((a, b) => a + b, 0) : 1), [man]);
-  const percentAt = useCallback((p: number, f: number) => {
-    if (!man) return 0;
-    const before = man.weights.slice(0, p).reduce((a, b) => a + b, 0);
-    return ((before + f * (man.weights[p] ?? 0)) / total) * 100;
-  }, [man, total]);
 
   /** The character offset of the first text on screen. */
-  const topOffset = useCallback((): number | undefined => {
-    const d = doc();
-    if (!d?.body) return undefined;
-    const { prefs: p } = st.current;
-    const x = p.margin + 4, y = TOP + 6;
-    const anyDoc = d as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null; caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
-    let node: Node | null = null, off = 0;
-    for (const [dx, dy] of [[0, 0], [20, 10], [60, 30], [120, 60]]) {
-      if (anyDoc.caretPositionFromPoint) { const c = anyDoc.caretPositionFromPoint(x + dx, y + dy); if (c) { node = c.offsetNode; off = c.offset; } }
-      else if (anyDoc.caretRangeFromPoint) { const r = anyDoc.caretRangeFromPoint(x + dx, y + dy); if (r) { node = r.startContainer; off = r.startOffset; } }
-      if (node && d.body.contains(node)) break;
-      node = null;
+  const firstVisible = useCallback((): number | undefined => {
+    const b = body(), gm = geo.current, v = view.current, be = bookEl.current;
+    if (!b || !gm || !v || !be) return undefined;
+    const nodes = textNodes(b).filter(t => t.data.trim());
+    if (!nodes.length) return undefined;
+    const bookLeft = be.getBoundingClientRect().left;
+    const vTop = v.getBoundingClientRect().top;
+    const start = st.current.page * gm.W;
+    const r = document.createRange();
+    const before = (rect: DOMRect | null) => !rect || (gm.paged ? rect.right - bookLeft <= start + 1 : rect.bottom <= vTop + 1);
+    let lo = 0, hi = nodes.length - 1, found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      r.selectNodeContents(nodes[mid]);
+      if (before(rectOf(r))) lo = mid + 1; else { found = mid; hi = mid - 1; }
     }
-    return node ? offsetOf(d.body, node, off) : undefined;
+    if (found < 0) return undefined;
+    const t = nodes[found];
+    let a = 0, z = t.data.length - 1, ch = 0;
+    while (a <= z) {
+      const mid = (a + z) >> 1;
+      r.setStart(t, mid); r.setEnd(t, mid + 1);
+      if (before(rectOf(r))) a = mid + 1; else { ch = mid; z = mid - 1; }
+    }
+    return offsetOf(b, t, ch);
   }, []);
 
-  /** Records where we are and saves it. */
-  const report = useCallback((pg?: number) => {
-    const s = scroller();
-    const { part: p, pages: n, prefs: pr } = st.current;
-    let f = 0;
-    if (pr.layout === "paged") f = n > 1 ? (pg ?? st.current.page) / n : 0;
-    else if (s) f = s.scrollHeight - s.clientHeight > 0 ? s.scrollTop / (s.scrollHeight - s.clientHeight) : 0;
+  const percentAt = useCallback((p: number, f: number) => {
+    const m = st.current.man;
+    if (!m) return 0;
+    const total = m.weights.reduce((a, b) => a + b, 0) || 1;
+    const before = m.weights.slice(0, p).reduce((a, b) => a + b, 0);
+    return ((before + f * (m.weights[p] ?? 0)) / total) * 100;
+  }, []);
+
+  /** Notes where we are (for re-layouts) and saves it. */
+  const report = useCallback(() => {
+    const gm = geo.current, v = view.current;
+    if (!gm || !v) return;
+    const { part: p, page: pg, pages: n, man: m } = st.current;
+    const f = gm.paged ? (n > 1 ? pg / n : 0) : v.scrollHeight - v.clientHeight > 0 ? v.scrollTop / (v.scrollHeight - v.clientHeight) : 0;
     setFrac(f);
-    const off = topOffset();
-    const pct = percentAt(p, f);
-    // On the last page of the last part, count it read.
-    const atEnd = st.current.man && p === st.current.man.spine.length - 1 && (pr.layout === "paged" ? (pg ?? st.current.page) >= n - 1 : f > 0.98);
-    save({ part: p, frac: f, off }, atEnd ? 100 : pct);
-  }, [percentAt, save, topOffset]);
+    const off = firstVisible();
+    anchor.current = off != null ? { off } : { frac: f };
+    const atEnd = m && p === m.spine.length - 1 && (gm.paged ? pg >= n - 1 : f > 0.98);
+    save({ part: p, frac: f, off }, atEnd ? 100 : percentAt(p, f));
+  }, [firstVisible, percentAt, save]);
 
-  const goPage = useCallback((pg: number) => {
-    const s = scroller();
-    const { pages: n, size: sz } = st.current;
-    if (!s || !sz) return;
-    const p = Math.max(0, Math.min(n - 1, pg));
-    s.scrollLeft = p * sz.w;
-    setPage(p);
-    report(p);
-  }, [report]);
+  const showPage = useCallback((pg: number, animate: boolean) => {
+    const be = bookEl.current, gm = geo.current;
+    if (!be || !gm) return;
+    be.style.transition = animate ? "transform .28s ease" : "none";
+    be.style.transform = `translate3d(${-pg * gm.W}px, 0, 0)`;
+    st.current.page = pg;
+    setPage(pg);
+  }, []);
 
-  /** Lays the part out and goes to the pending position (or keeps the current one). */
-  const layout = useCallback((keep?: Pending) => {
-    const d = doc();
-    const { prefs: p, size: sz } = st.current;
-    if (!d?.documentElement || !sz) return;
-    let el = d.getElementById("lp-style");
-    if (!el) {
-      el = d.createElementNS(XHTML, "style");
-      el.id = "lp-style";
-      (d.head ?? d.documentElement).appendChild(el);
+  /** Lays the part out for the current window and settings, then goes to target (or keeps the place). */
+  const layout = useCallback((target?: Target) => {
+    const be = bookEl.current, v = view.current, b = body();
+    const gm = measure();
+    if (!be || !v || !b || !gm || !gm.W) return;
+    geo.current = gm;
+    headStyle("lp-user-css", userCss(st.current.prefs, gm));
+    const s = be.style;
+    if (gm.paged) {
+      Object.assign(s, { position: "absolute", top: "0", left: `${gm.m}px`, width: `${gm.W - 2 * gm.m}px`, height: `${gm.H}px`, maxWidth: "none", margin: "0", padding: "0",
+        columnCount: String(gm.cols), columnGap: `${gm.g}px`, columnFill: "auto" });
+      v.style.overflow = "hidden";
+      v.scrollTop = 0;
+    } else {
+      Object.assign(s, { position: "relative", top: "", left: "", width: "auto", height: "auto", maxWidth: `min(${gm.W - 2 * gm.m}px, 42em)`, margin: "0 auto", padding: "0 0 48px",
+        columnCount: "auto", columnGap: "normal", columnFill: "", transform: "none", transition: "none" });
+      v.style.overflow = "hidden auto";
     }
-    el.textContent = styleFor(p, sz.w, sz.h);
-    const s = scroller()!;
-    const target = keep ?? pending.current ?? {};
+    const to = target ?? pending.current ?? anchor.current;
     pending.current = null;
-    if (p.layout === "paged") {
-      const n = Math.max(1, Math.round(d.documentElement.scrollWidth / sz.w));
+    // The character the target points at, if any.
+    const rectFor = (): DOMRect | null => {
+      if (to.anchor) {
+        const el = b.querySelector(`[id="${CSS.escape(to.anchor)}"], [name="${CSS.escape(to.anchor)}"]`);
+        return el?.getBoundingClientRect() ?? null;
+      }
+      if (to.off == null) return null;
+      const at = locate(b, to.off);
+      if (!at) return null;
+      const r = document.createRange();
+      r.setStart(at.node, at.offset);
+      r.setEnd(at.node, Math.min(at.node.data.length, at.offset + 1));
+      const rect = r.getBoundingClientRect();
+      return rect.width || rect.height ? rect : null;
+    };
+    if (gm.paged) {
+      be.style.transition = "none";
+      be.style.transform = "translate3d(0,0,0)";
+      const k = Math.max(1, Math.round((be.scrollWidth + gm.g) / (gm.colW + gm.g)));
+      const n = Math.max(1, Math.ceil(k / gm.cols));
       st.current.pages = n;
       setPages(n);
       let pg = 0;
-      if (target.end) pg = n - 1;
-      else if (target.anchor || target.off != null) {
-        let rect: DOMRect | null = null;
-        if (target.anchor) rect = d.getElementById(target.anchor)?.getBoundingClientRect() ?? null;
-        else if (d.body) {
-          const at = locate(d.body, target.off!);
-          if (at) { const r = d.createRange(); r.setStart(at.node, at.offset); r.setEnd(at.node, Math.min(at.node.data.length, at.offset + 1)); rect = r.getBoundingClientRect(); }
-        }
-        if (rect && (rect.width || rect.height)) pg = Math.floor((rect.left + s.scrollLeft) / sz.w);
-        else if (target.frac != null) pg = Math.floor(target.frac * n);
-      } else if (target.frac != null) pg = Math.floor(target.frac * n + 0.0001);
-      pg = Math.max(0, Math.min(n - 1, pg));
-      s.scrollLeft = pg * sz.w;
-      st.current.page = pg;
-      setPage(pg);
-      report(pg);
+      if (to.end) pg = n - 1;
+      else {
+        const rect = rectFor();
+        if (rect) pg = Math.floor(Math.floor((rect.left - be.getBoundingClientRect().left + 1) / (gm.colW + gm.g)) / gm.cols);
+        else if (to.frac != null) pg = Math.floor(to.frac * n + 0.0001);
+      }
+      showPage(Math.max(0, Math.min(n - 1, pg)), false);
     } else {
       st.current.pages = 1;
       setPages(1);
-      let top = 0;
-      if (target.end) top = s.scrollHeight;
-      else if (target.anchor || target.off != null) {
-        let rect: DOMRect | null = null;
-        if (target.anchor) rect = d.getElementById(target.anchor)?.getBoundingClientRect() ?? null;
-        else if (d.body) {
-          const at = locate(d.body, target.off!);
-          if (at) { const r = d.createRange(); r.setStart(at.node, at.offset); rect = r.getBoundingClientRect(); }
-        }
-        if (rect) top = rect.top + s.scrollTop - TOP;
-        else if (target.frac != null) top = target.frac * (s.scrollHeight - s.clientHeight);
-      } else if (target.frac != null) top = target.frac * (s.scrollHeight - s.clientHeight);
-      s.scrollTop = top;
       setPage(0);
-      report();
+      st.current.page = 0;
+      let top = 0;
+      if (to.end) top = v.scrollHeight;
+      else {
+        const rect = rectFor();
+        if (rect) top = rect.top - v.getBoundingClientRect().top + v.scrollTop - 8;
+        else if (to.frac != null) top = to.frac * (v.scrollHeight - v.clientHeight);
+      }
+      v.scrollTop = top;
     }
-    if (target.flash && d.body) {
-      const [a, b] = target.flash;
-      wrapRange(d, d.body, a, b, "yellow", -1);
-      d.querySelectorAll('mark[data-id="-1"]').forEach(m => { m.setAttribute("class", "lp-flash"); setTimeout(() => m.setAttribute("class", ""), 1600); });
+    if (to.flash) {
+      const [a, z] = to.flash;
+      wrapRange(b, a, z, "", -1, "lp-flash");
+      setTimeout(() => unwrap(b, "mark.lp-flash"), 1800);
     }
-  }, [report]);
+    report();
+  }, [measure, report, showPage]);
 
   const paint = useCallback(() => {
-    const d = doc();
-    if (!d?.body) return;
+    const b = body();
+    if (!b) return;
     for (const m of st.current.marks) {
-      if (m.kind === "highlight" && m.locator.part === st.current.part && m.locator.start != null && m.locator.end != null && !d.querySelector(`mark[data-id="${m.id}"]`)) {
-        wrapRange(d, d.body, m.locator.start, m.locator.end, m.color, m.id);
+      if (m.kind === "highlight" && m.locator.part === st.current.part && m.locator.start != null && m.locator.end != null && !b.querySelector(`mark[data-id="${m.id}"]`)) {
+        wrapRange(b, m.locator.start, m.locator.end, m.color, m.id);
       }
     }
   }, []);
 
-  const goPart = useCallback((p: number, to: Pending) => {
-    const { man: m, part: cur } = st.current;
+  // A part arrived: put it on the page.
+  useEffect(() => {
+    const be = bookEl.current;
+    if (!data || !be) return;
+    headStyle("lp-book-css", data.css);
+    headStyle("lp-fonts", data.fonts);
+    const b = document.createElement("div");
+    b.className = `lp-body ${data.body.class}`.trim();
+    if (data.body.style) b.setAttribute("style", data.body.style);
+    if (data.body.lang) b.lang = data.body.lang;
+    if (data.body.dir) b.dir = data.body.dir;
+    b.appendChild(safeNodes(data.html));
+    be.replaceChildren(b);
+    paint();
+    setLoading(false);
+    layout();
+    // Pictures and fonts arriving later change the layout: lay out again, keeping the place.
+    let t: ReturnType<typeof setTimeout>;
+    const again = () => { clearTimeout(t); t = setTimeout(() => layout(anchor.current), 150); };
+    b.querySelectorAll("img, image").forEach(img => { if (!(img as HTMLImageElement).complete) img.addEventListener("load", again, { once: true }); });
+    document.fonts?.ready.then(again).catch(() => {});
+    return () => clearTimeout(t);
+  }, [data, layout, paint]);
+
+  // Window size and settings changes keep the place.
+  useEffect(() => {
+    const v = view.current;
+    if (!v) return;
+    let t: ReturnType<typeof setTimeout>;
+    let w = v.clientWidth, h = v.clientHeight;
+    const ro = new ResizeObserver(() => {
+      if (v.clientWidth === w && v.clientHeight === h) return;
+      w = v.clientWidth; h = v.clientHeight;
+      clearTimeout(t);
+      t = setTimeout(() => { if (body()) layout(anchor.current); }, 120);
+    });
+    ro.observe(v);
+    return () => { ro.disconnect(); clearTimeout(t); };
+  }, [layout]);
+  useEffect(() => {
+    if (body() && !st.current.loading) layout(anchor.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefs.fontSize, prefs.font, prefs.lineHeight, prefs.margin, prefs.layout, prefs.align, prefs.theme]);
+
+  useEffect(() => { paint(); }, [marks, paint]);
+  // No swipe-to-go-back (or pull-to-refresh) while reading: those gestures turn pages here.
+  useEffect(() => {
+    const h = document.documentElement, b = document.body;
+    const before = [h.style.overscrollBehavior, b.style.overscrollBehavior];
+    h.style.overscrollBehavior = b.style.overscrollBehavior = "none";
+    return () => { h.style.overscrollBehavior = before[0]; b.style.overscrollBehavior = before[1]; };
+  }, []);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 2200); return () => clearTimeout(t); }, [toast]);
+
+  // ---- moving around -------------------------------------------------------------------------------------
+  const goPart = useCallback((p: number, to: Target) => {
+    const m = st.current.man;
     if (!m) return;
     const target = Math.max(0, Math.min(m.spine.length - 1, p));
-    if (target === cur && doc()?.body) { layout(to); return; }
+    setPop(null);
+    if (target === st.current.part && body()) { layout(to); return; }
     pending.current = to;
-    setLoading(true);
     setPart(target);
   }, [layout]);
 
   const next = useCallback(() => {
     touch();
-    const { prefs: p, page: pg, pages: n, part: pt, man: m, size: sz } = st.current;
-    const s = scroller();
-    if (p.layout === "paged") {
-      if (pg < n - 1) return goPage(pg + 1);
-    } else if (s && sz && s.scrollTop + s.clientHeight < s.scrollHeight - 4) {
-      s.scrollBy({ top: sz.h - TOP - BOTTOM - 24, behavior: "smooth" });
+    setPop(null);
+    setChrome(false);
+    const { page: pg, pages: n, part: pt, man: m, loading: l } = st.current;
+    const gm = geo.current, v = view.current;
+    if (l || !gm) return;
+    if (gm.paged) {
+      if (pg < n - 1) { showPage(pg + 1, true); report(); return; }
+    } else if (v && v.scrollTop + v.clientHeight < v.scrollHeight - 4) {
+      v.scrollBy({ top: v.clientHeight - 60, behavior: "smooth" });
       return;
     }
     if (m && pt < m.spine.length - 1) goPart(pt + 1, { frac: 0 });
-    else { setToast("That's the end of the book"); report(); }
-  }, [goPage, goPart, report, touch]);
+    else setToast("That's the end of the book");
+  }, [goPart, report, showPage, touch]);
 
   const prev = useCallback(() => {
     touch();
-    const { prefs: p, page: pg, part: pt, size: sz } = st.current;
-    const s = scroller();
-    if (p.layout === "paged") {
-      if (pg > 0) return goPage(pg - 1);
-    } else if (s && sz && s.scrollTop > 4) {
-      s.scrollBy({ top: -(sz.h - TOP - BOTTOM - 24), behavior: "smooth" });
+    setPop(null);
+    setChrome(false);
+    const { page: pg, part: pt, loading: l } = st.current;
+    const gm = geo.current, v = view.current;
+    if (l || !gm) return;
+    if (gm.paged) {
+      if (pg > 0) { showPage(pg - 1, true); report(); return; }
+    } else if (v && v.scrollTop > 4) {
+      v.scrollBy({ top: -(v.clientHeight - 60), behavior: "smooth" });
       return;
     }
     if (pt > 0) goPart(pt - 1, { end: true });
-  }, [goPage, goPart, touch]);
+    else setToast("That's the start of the book");
+  }, [goPart, report, showPage, touch]);
 
-  // Re-lay out on size or settings changes, keeping the place.
+  const toggleFull = useCallback(() => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else document.documentElement.requestFullscreen?.().catch(() => {});
+  }, []);
   useEffect(() => {
-    if (!doc()?.body || loading) return;
-    const off = topOffset();
-    layout(off != null ? { off } : { frac });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [size?.w, size?.h, prefs.fontSize, prefs.font, prefs.lineHeight, prefs.margin, prefs.layout, prefs.align, prefs.theme]);
+    const on = () => setFull(!!document.fullscreenElement);
+    document.addEventListener("fullscreenchange", on);
+    return () => document.removeEventListener("fullscreenchange", on);
+  }, []);
 
-  useEffect(() => { paint(); }, [marks, paint]);
-
-  // Keys on the app's own page (the frame has its own listener, below).
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => keyNav(e);
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.closest?.("input, textarea, select")) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && !e.shiftKey)) { e.preventDefault(); next(); }
+      else if (e.key === "ArrowLeft" || e.key === "PageUp" || (e.key === " " && e.shiftKey)) { e.preventDefault(); prev(); }
+      else if (e.key === "Escape") { setPanel(null); setPop(null); }
+      else if (e.key === "f" || e.key === "F") toggleFull();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
-  function keyNav(e: KeyboardEvent) {
-    if ((e.target as HTMLElement)?.closest?.("input, textarea")) return;
-    if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && !e.shiftKey)) { e.preventDefault(); next(); }
-    else if (e.key === "ArrowLeft" || e.key === "PageUp" || (e.key === " " && e.shiftKey)) { e.preventDefault(); prev(); }
-    else if (e.key === "Escape") { setPanel(null); setPop(null); }
-  }
+  }, [next, prev, toggleFull]);
 
-  function onLoad() {
-    const d = doc();
-    if (!d) return;
-    setLoading(false);
-    layout();
-    paint();
-    // Pictures and fonts arriving later change the layout: lay out again, keeping the place.
+  // Selecting text offers highlight colours.
+  useEffect(() => {
     let t: ReturnType<typeof setTimeout>;
-    const again = () => { clearTimeout(t); t = setTimeout(() => { const off = topOffset(); layout(off != null ? { off } : undefined); }, 120); };
-    d.querySelectorAll("img").forEach(img => { if (!(img as HTMLImageElement).complete) img.addEventListener("load", again, { once: true }); });
-    d.fonts?.ready.then(again).catch(() => {});
+    const onSel = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const sel = document.getSelection(), b = body();
+        if (!sel || sel.isCollapsed || !b || !sel.rangeCount) { setPop(p => (p && p.markId == null ? null : p)); return; }
+        const r = sel.getRangeAt(0);
+        if (!b.contains(r.commonAncestorContainer)) return;
+        const text = sel.toString().trim();
+        if (!text || text.length > 4000) return;
+        const rect = r.getBoundingClientRect();
+        setPop({ x: rect.left + rect.width / 2, y: rect.top, start: offsetOf(b, r.startContainer, r.startOffset), end: offsetOf(b, r.endContainer, r.endOffset), text });
+      }, 250);
+    };
+    document.addEventListener("selectionchange", onSel);
+    return () => { document.removeEventListener("selectionchange", onSel); clearTimeout(t); };
+  }, []);
 
-    d.addEventListener("keydown", keyNav);
-    d.addEventListener("click", e => {
-      const target = e.target as Element;
-      const mark = target.closest?.("mark.lp-hl");
-      const a = target.closest?.("a[href]");
-      if (a) {
-        e.preventDefault();
-        const href = a.getAttribute("href")!;
-        if (/^[a-z]+:/i.test(href)) { if (/^https?:/i.test(href)) window.open(href, "_blank", "noopener,noreferrer"); return; }
-        const { man: m, part: pt } = st.current;
-        if (!m) return;
-        const [file, hash] = href.split("#");
-        const base = m.spine[pt].href;
-        const full = file ? new URL(file, `https://x/${base}`).pathname.slice(1) : base;
-        const idx = m.spine.findIndex(s => decodeURIComponent(s.href) === decodeURIComponent(full));
-        if (idx >= 0) goPart(idx, hash ? { anchor: decodeURIComponent(hash) } : { frac: 0 });
-        return;
-      }
-      const sel = d.getSelection();
-      if (sel && !sel.isCollapsed) return;
-      if (mark) {
-        const r = mark.getBoundingClientRect();
-        setPop({ x: r.left + r.width / 2, y: r.top, markId: Number(mark.getAttribute("data-id")) });
-        return;
-      }
-      if (st.current.chrome && panel) { setPanel(null); return; }
-      setPop(null);
-      const w = st.current.size?.w ?? 1;
-      const x = (e as MouseEvent).clientX / w;
-      if (x < 0.28) prev(); else if (x > 0.72) next(); else setChrome(c => !c);
-    });
-    let tx = 0, ty = 0, tt = 0;
-    d.addEventListener("touchstart", e => { tx = e.touches[0].clientX; ty = e.touches[0].clientY; tt = Date.now(); }, { passive: true });
-    d.addEventListener("touchend", e => {
-      const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty;
-      if (st.current.prefs.layout === "paged" && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5 && Date.now() - tt < 800) {
-        const sel = d.getSelection();
-        if (!sel || sel.isCollapsed) { if (dx < 0) next(); else prev(); }
-      }
-    }, { passive: true });
-    let wheelAt = 0;
-    d.addEventListener("wheel", e => {
-      if (st.current.prefs.layout !== "paged") { touch(); clearTimeout(t); t = setTimeout(() => report(), 400); return; }
-      if (Date.now() - wheelAt < 350) return;
-      const dlt = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      if (Math.abs(dlt) < 8) return;
-      wheelAt = Date.now();
-      if (dlt > 0) next(); else prev();
-    }, { passive: true });
-    d.addEventListener("scroll", () => { if (st.current.prefs.layout === "scroll") { touch(); clearTimeout(t); t = setTimeout(() => report(), 400); } });
-    const onSelect = () => setTimeout(() => {
-      const sel = d.getSelection();
-      if (!sel || sel.isCollapsed || !d.body) return;
-      const text = sel.toString().trim();
-      if (!text || text.length > 4000) return;
-      const r = sel.getRangeAt(0);
-      const start = offsetOf(d.body, r.startContainer, r.startOffset);
-      const end = offsetOf(d.body, r.endContainer, r.endOffset);
-      const rect = r.getBoundingClientRect();
-      setPop({ x: rect.left + rect.width / 2, y: rect.top, start, end, text });
-    }, 10);
-    d.addEventListener("mouseup", onSelect);
-    d.addEventListener("touchend", onSelect);
+  function onClick(e: React.MouseEvent) {
+    if (Date.now() - swiped.current < 400) return;
+    const sel = document.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+    const t = e.target as Element;
+    const a = t.closest?.(XHTML_LINK) as HTMLElement | null;
+    if (a) {
+      e.preventDefault();
+      const ext = a.dataset.lpExt;
+      if (ext) { window.open(ext, "_blank", "noopener,noreferrer"); return; }
+      const [file, hash] = (a.dataset.lpHref ?? "").split("#");
+      const m = st.current.man;
+      const idx = m ? m.spine.findIndex(s => s.href === file || decodeURIComponent(s.href) === decodeURIComponent(file)) : -1;
+      if (idx >= 0) goPart(idx, hash ? { anchor: decodeURIComponent(hash) } : { frac: 0 });
+      return;
+    }
+    const mark = t.closest?.("mark.lp-hl") as HTMLElement | null;
+    if (mark) {
+      const r = mark.getBoundingClientRect();
+      const id = Number(mark.dataset.id);
+      setNote(st.current.marks.find(x => x.id === id)?.note ?? "");
+      setPop({ x: r.left + r.width / 2, y: r.top, markId: id });
+      return;
+    }
+    if (st.current.panel) { setPanel(null); return; }
+    if (pop) { setPop(null); return; }
+    const v = view.current!.getBoundingClientRect();
+    const x = (e.clientX - v.left) / v.width;
+    if (st.current.prefs.layout !== "scroll" && x < 0.3) prev();
+    else if (st.current.prefs.layout !== "scroll" && x > 0.7) next();
+    else setChrome(c => !c);
   }
 
+  const touchAt = useRef({ x: 0, y: 0, t: 0 });
+  function onTouchStart(e: React.TouchEvent) { touchAt.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() }; }
+  function onTouchEnd(e: React.TouchEvent) {
+    const dx = e.changedTouches[0].clientX - touchAt.current.x, dy = e.changedTouches[0].clientY - touchAt.current.y;
+    if (st.current.prefs.layout === "scroll" || Math.abs(dx) < 45 || Math.abs(dx) < Math.abs(dy) * 1.4 || Date.now() - touchAt.current.t > 800) return;
+    const sel = document.getSelection();
+    if (sel && !sel.isCollapsed) return;
+    swiped.current = Date.now();
+    if (dx < 0) next(); else prev();
+  }
+  const wheelAt = useRef(0);
+  function onWheel(e: React.WheelEvent) {
+    if (st.current.prefs.layout === "scroll") return;
+    const d = Math.abs(e.deltaY) > Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (Math.abs(d) < 6 || Date.now() - wheelAt.current < 320) return;
+    wheelAt.current = Date.now();
+    if (d > 0) next(); else prev();
+  }
+  const scrollT = useRef<ReturnType<typeof setTimeout>>(undefined);
+  function onScroll() {
+    if (st.current.prefs.layout !== "scroll") return;
+    touch();
+    clearTimeout(scrollT.current);
+    scrollT.current = setTimeout(() => report(), 350);
+  }
+
+  // ---- highlights and bookmarks --------------------------------------------------------------------------
   async function addHighlight(color: string) {
     if (!pop || pop.start == null || pop.end == null) return;
     const loc = { part, start: pop.start, end: pop.end, frac };
@@ -421,26 +566,35 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
     if (r.ok) {
       const { id } = await r.json();
       setMarks(m => [...m, { id, kind: "highlight", locator: loc, text: pop.text ?? "", note: "", color, created_at: new Date().toISOString() }]);
-    }
-    doc()?.getSelection()?.removeAllRanges();
+    } else setToast("Couldn't save the highlight");
+    document.getSelection()?.removeAllRanges();
     setPop(null);
   }
-
+  async function recolor(id: number, color: string) {
+    await fetch(`/api/marks/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ color }) });
+    setMarks(m => m.map(x => (x.id === id ? { ...x, color } : x)));
+    body()?.querySelectorAll<HTMLElement>(`mark[data-id="${id}"]`).forEach(el => { el.style.background = HL_COLORS[color]; });
+  }
+  async function saveNote(id: number) {
+    await fetch(`/api/marks/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note }) });
+    setMarks(m => m.map(x => (x.id === id ? { ...x, note } : x)));
+    setPop(null);
+    setToast("Note saved");
+  }
   async function removeMark(id: number) {
     await fetch(`/api/marks/${id}`, { method: "DELETE" });
     setMarks(m => m.filter(x => x.id !== id));
-    const d = doc();
-    d?.querySelectorAll(`mark[data-id="${id}"]`).forEach(m => { const p = m.parentNode!; while (m.firstChild) p.insertBefore(m.firstChild, m); p.removeChild(m); p.normalize(); });
+    const b = body();
+    if (b) unwrap(b, `mark[data-id="${id}"]`);
     setPop(null);
   }
 
-  const here = marks.find(m => m.kind === "bookmark" && m.locator.part === part && (prefs.layout === "paged" ? Math.floor((m.locator.frac ?? 0) * pages + 0.0001) === page : Math.abs((m.locator.frac ?? 0) - frac) < 0.02));
+  const here = marks.find(m => m.kind === "bookmark" && m.locator.part === part && (prefs.layout !== "scroll" ? Math.floor((m.locator.frac ?? 0) * pages + 0.0001) === page : Math.abs((m.locator.frac ?? 0) - frac) < 0.02));
   async function toggleBookmark() {
     if (here) { removeMark(here.id); setToast("Bookmark removed"); return; }
-    const off = topOffset();
-    const d = doc();
-    let text = "";
-    if (d?.body && off != null) text = (d.body.textContent ?? "").slice(off, off + 140).replace(/\s+/g, " ").trim();
+    const off = firstVisible();
+    const b = body();
+    const text = b && off != null ? (b.textContent ?? "").slice(off, off + 140).replace(/\s+/g, " ").trim() : "";
     const loc = { part, frac, off };
     const r = await fetch(`/api/books/${book.id}/marks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "bookmark", locator: loc, text }) });
     if (r.ok) { const { id } = await r.json(); setMarks(m => [...m, { id, kind: "bookmark", locator: loc, text, note: "", color: "", created_at: new Date().toISOString() }]); setToast("Bookmarked"); }
@@ -453,44 +607,50 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
     setHits(r.ok ? await r.json() : []);
   }
 
+  // ---- what to show --------------------------------------------------------------------------------------
   const toc = useMemo(() => (man ? flatToc(man.toc) : []), [man]);
   const chapter = useMemo(() => {
     let cur: (TocItem & { depth: number }) | undefined;
-    for (const t of toc) if (t.part >= 0 && t.part <= part) cur = !cur || t.part >= cur.part ? t : cur;
+    for (const t of toc) if (t.part >= 0 && t.part <= part && (!cur || t.part >= cur.part)) cur = t;
     return cur;
   }, [toc, part]);
-  const pct = man ? percentAt(part, frac) : 0;
+  const total = useMemo(() => (man ? man.weights.reduce((a, b) => a + b, 0) || 1 : 1), [man]);
+  const pctOf = (p: number, f: number) => (man ? ((man.weights.slice(0, p).reduce((a, b) => a + b, 0) + f * (man.weights[p] ?? 0)) / total) * 100 : 0);
+  const pct = pctOf(part, frac);
+  const bookmarks = marks.filter(m => m.kind === "bookmark");
+  const highlights = marks.filter(m => m.kind === "highlight");
   const left = book.words ? fmtLeft(((100 - pct) / 100) * book.words / 250) : "";
+  const paged = prefs.layout !== "scroll";
+  const pageLabel = paged && pages > 1 ? `${page + 1} of ${pages}` : "";
 
   if (error) return <div className="rd" data-theme={prefs.theme}><div className="rd-msg"><div><p>{error}</p><p style={{ marginTop: 12 }}><Link href={`/book/${book.id}`} className="text-link">Back to the book</Link></p></div></div></div>;
 
   return (
     <div className={`rd ${chrome ? "" : "chrome-off"}`} data-theme={prefs.theme}>
-      <div className="rd-stage" ref={stage}>
-        {man && size && (
-          <iframe
-            ref={frame}
-            key={`${part}`}
-            src={resUrl(book.id, man.spine[part].href)}
-            sandbox="allow-same-origin"
-            title={book.title}
-            onLoad={onLoad}
-            style={{ left: 0, top: 0, width: size.w, height: size.h, opacity: loading ? 0 : 1 }}
-          />
-        )}
-        {(loading || !man) && <div className="rd-msg">Opening…</div>}
+      <div className="rd-stage">
+        <div className="rd-head-line">{chapter?.title ?? book.title}</div>
+        <div className={`rd-view ${paged ? "paged" : "scroll"}`} ref={view} onClick={onClick} onTouchStart={onTouchStart} onTouchEnd={onTouchEnd} onWheel={onWheel} onScroll={onScroll}
+          style={{ opacity: loading ? 0 : 1 }}>
+          <div className="lp-book" ref={bookEl} />
+        </div>
+        {paged && <>
+          <button className="rd-side left" onClick={prev} aria-label="Previous page"><Icon name="back" /></button>
+          <button className="rd-side right" onClick={next} aria-label="Next page"><Icon name="back" /></button>
+        </>}
+        {loading && <div className="rd-msg">Opening…</div>}
         <div className="rd-foot">
-          <span>{chapter?.title ?? ""}</span>
-          <span>{prefs.layout === "paged" && pages > 1 ? `${pages - page - 1 === 0 ? "Last page" : `${pages - page - 1} page${pages - page - 1 === 1 ? "" : "s"} left`} in chapter · ` : ""}{Math.floor(pct)}%</span>
+          <span>{pageLabel ? `Page ${pageLabel}` : ""}</span>
+          <span>{Math.floor(pct)}%</span>
         </div>
       </div>
 
       <div className="rd-bar rd-top">
         <Link href={`/book/${book.id}`} className="rd-btn" aria-label="Back to the book"><Icon name="back" /></Link>
-        <div className="rd-title">{book.title}</div>
-        <button className={`rd-btn ${here ? "on" : ""}`} onClick={toggleBookmark} aria-label="Bookmark this page" title="Bookmark"><Icon name="bookmark" /></button>
-        <button className="rd-btn" onClick={() => setPanel(panel === "nav" ? null : "nav")} aria-label="Contents, bookmarks and search" title="Contents"><Icon name="toc" /></button>
-        <button className="rd-btn" onClick={() => setPanel(panel === "settings" ? null : "settings")} aria-label="Reading settings" title="Settings"><Icon name="type" /></button>
+        <div className="rd-title">{book.title}<small>{chapter?.title ?? ""}</small></div>
+        <button className={`rd-btn ${here ? "on" : ""}`} onClick={toggleBookmark} aria-label="Bookmark this page" title="Bookmark this page"><Icon name="bookmark" /></button>
+        <button className="rd-btn" onClick={() => setPanel(panel === "nav" ? null : "nav")} aria-label="Contents, bookmarks, highlights and search" title="Contents"><Icon name="toc" /></button>
+        <button className="rd-btn" onClick={() => setPanel(panel === "settings" ? null : "settings")} aria-label="Reading settings" title="Reading settings"><Icon name="type" /></button>
+        <button className="rd-btn rd-hide-sm" onClick={toggleFull} aria-label={full ? "Leave full screen" : "Full screen"} title="Full screen (F)">{full ? "⤡" : "⤢"}</button>
       </div>
 
       <div className="rd-bar rd-bottom">
@@ -506,19 +666,29 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
           }} aria-label="Position in the book" />
         <div className="rd-row">
           <button className="rd-btn" onClick={() => goPart(part - 1, { frac: 0 })} disabled={part === 0}>‹ Chapter</button>
-          <span>{Math.round(pct)}%{left ? ` · ${left}` : ""}</span>
+          {paged && <button className="rd-btn" onClick={prev} aria-label="Previous page">‹</button>}
+          <span>{pageLabel ? `Page ${pageLabel} · ` : ""}{Math.round(pct)}%{left ? ` · ${left}` : ""}</span>
+          {paged && <button className="rd-btn" onClick={next} aria-label="Next page">›</button>}
           <button className="rd-btn" onClick={() => goPart(part + 1, { frac: 0 })} disabled={!man || part >= man.spine.length - 1}>Chapter ›</button>
         </div>
       </div>
 
       {pop && (
-        <div className="rd-hl-pop" style={{ left: Math.max(8, Math.min((size?.w ?? 300) - 230, pop.x - 110)), top: Math.max(50, pop.y - 50) }}>
-          {pop.markId != null
-            ? <button className="rd-btn" onClick={() => removeMark(pop.markId!)}><Icon name="trash" size={14} /> Remove highlight</button>
-            : <>
-              {Object.entries(HL_COLORS).map(([c, v]) => <button key={c} style={{ background: v }} onClick={() => addHighlight(c)} aria-label={`Highlight ${c}`} />)}
-              <button className="rd-btn" onClick={() => { navigator.clipboard?.writeText(pop.text ?? ""); setPop(null); setToast("Copied"); }}>Copy</button>
-            </>}
+        <div className="rd-hl-pop" style={{ left: Math.max(8, Math.min(window.innerWidth - 268, pop.x - 130)), top: pop.y > 140 ? pop.y - (pop.markId != null ? 130 : 54) : pop.y + 28 }}
+          onClick={e => e.stopPropagation()}>
+          {pop.markId != null ? (
+            <div className="rd-hl-edit">
+              <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                {Object.entries(HL_COLORS).map(([c, v]) => <button key={c} className="rd-dot" style={{ background: v }} onClick={() => recolor(pop.markId!, c)} aria-label={`Make it ${c}`} />)}
+                <button className="rd-btn" onClick={() => removeMark(pop.markId!)} aria-label="Remove highlight"><Icon name="trash" size={14} /></button>
+              </div>
+              <textarea className="rd-input" rows={2} value={note} onChange={e => setNote(e.target.value)} placeholder="Add a note" />
+              <button className="rd-btn" onClick={() => saveNote(pop.markId!)}>Save note</button>
+            </div>
+          ) : <>
+            {Object.entries(HL_COLORS).map(([c, v]) => <button key={c} className="rd-dot" style={{ background: v }} onClick={() => addHighlight(c)} aria-label={`Highlight ${c}`} />)}
+            <button className="rd-btn" onClick={() => { navigator.clipboard?.writeText(pop.text ?? ""); setPop(null); setToast("Copied"); }}>Copy</button>
+          </>}
         </div>
       )}
       {toast && <div className="rd-toast">{toast}</div>}
@@ -538,41 +708,36 @@ export default function EpubReader({ book, initial }: { book: { id: number; titl
                 onClick={() => { const h = t.href.split("#")[1]; goPart(t.part, h ? { anchor: decodeURIComponent(h) } : { frac: 0 }); setPanel(null); }}>
                 {t.title}
               </button>
-            )) : <p className="rd-item">This book has no table of contents.</p>)}
-            {navTab === "bookmarks" && (() => {
-              const list = marks.filter(m => m.kind === "bookmark");
-              return list.length ? list.map(m => (
+            )) : man?.spine.map((s, i) => (
+              <button key={i} className={`rd-item ${i === part ? "cur" : ""}`} onClick={() => { goPart(i, { frac: 0 }); setPanel(null); }}>Part {i + 1}</button>
+            )))}
+            {navTab === "bookmarks" && (bookmarks.length ? bookmarks.map(m => (
                 <div key={m.id} style={{ display: "flex", alignItems: "center" }}>
                   <button className="rd-item" onClick={() => { goPart(m.locator.part, { off: m.locator.off, frac: m.locator.frac }); setPanel(null); }}>
-                    {m.text || "Bookmark"}<small>{Math.round(percentAt(m.locator.part, m.locator.frac ?? 0))}% · {m.created_at.slice(0, 10)}</small>
+                    {m.text || "Bookmark"}<small>{Math.round(pctOf(m.locator.part, m.locator.frac ?? 0))}% · {m.created_at.slice(0, 10)}</small>
                   </button>
                   <button className="rd-btn" onClick={() => removeMark(m.id)} aria-label="Remove"><Icon name="trash" size={14} /></button>
                 </div>
-              )) : <p className="rd-item">No bookmarks yet. Tap the bookmark at the top to add one.</p>;
-            })()}
-            {navTab === "highlights" && (() => {
-              const list = marks.filter(m => m.kind === "highlight");
-              return list.length ? list.map(m => (
+              )) : <p className="rd-item">No bookmarks yet. Tap the bookmark at the top to add one.</p>)}
+            {navTab === "highlights" && (highlights.length ? highlights.map(m => (
                 <div key={m.id} style={{ display: "flex", alignItems: "center" }}>
                   <button className="rd-item" onClick={() => { goPart(m.locator.part, { off: m.locator.start, frac: m.locator.frac }); setPanel(null); }}>
                     <span style={{ background: HL_COLORS[m.color], padding: "0 2px", borderRadius: 2 }}>{m.text}</span>
-                    {m.note && <small>{m.note}</small>}
-                    <small>{Math.round(percentAt(m.locator.part, m.locator.frac ?? 0))}%</small>
+                    {m.note && <small>✎ {m.note}</small>}
+                    <small>{Math.round(pctOf(m.locator.part, m.locator.frac ?? 0))}%</small>
                   </button>
                   <button className="rd-btn" onClick={() => removeMark(m.id)} aria-label="Remove"><Icon name="trash" size={14} /></button>
                 </div>
-              )) : <p className="rd-item">No highlights yet. Select some text to highlight it.</p>;
-            })()}
+              )) : <p className="rd-item">No highlights yet. Select some text to highlight it.</p>)}
             {navTab === "search" && <>
-              <div style={{ display: "flex", gap: 6, padding: "6px 6px 10px" }}>
-                <input className="rd-input" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => e.key === "Enter" && search()} placeholder="Search this book" autoFocus />
-                <button className="rd-btn" onClick={search} aria-label="Search"><Icon name="search" /></button>
-              </div>
-              {hits === null && query && <p className="rd-item">Press Enter to search.</p>}
+              <form style={{ display: "flex", gap: 6, padding: "6px 6px 10px" }} onSubmit={e => { e.preventDefault(); search(); }}>
+                <input className="rd-input" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search this book" autoFocus />
+                <button className="rd-btn" aria-label="Search"><Icon name="search" /></button>
+              </form>
               {hits?.length === 0 && <p className="rd-item">Not found.</p>}
               {hits?.map((h, i) => (
                 <button key={i} className="rd-item" onClick={() => { goPart(h.part, { off: h.offset, flash: [h.offset, h.offset + query.trim().length] }); setPanel(null); }}>
-                  {h.snippet}<small>{Math.round(percentAt(h.part, h.frac))}%</small>
+                  {h.snippet}<small>{Math.round(pctOf(h.part, h.frac))}%</small>
                 </button>
               ))}
             </>}

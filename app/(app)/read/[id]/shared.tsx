@@ -10,11 +10,12 @@ export interface Prefs {
   font: "publisher" | "serif" | "sans" | "mono";
   lineHeight: number;       // 0 = the book's own
   margin: number;           // px each side
-  layout: "paged" | "scroll";
+  layout: "paged" | "two" | "scroll";
+  pdfMode: "pages" | "scroll";
   align: "publisher" | "justify" | "left";
   pdfFit: "width" | "page";
 }
-export const DEFAULT_PREFS: Prefs = { theme: "dark", fontSize: 110, font: "publisher", lineHeight: 0, margin: 28, layout: "paged", align: "publisher", pdfFit: "width" };
+export const DEFAULT_PREFS: Prefs = { theme: "dark", fontSize: 110, font: "publisher", lineHeight: 0, margin: 28, layout: "paged", align: "publisher", pdfFit: "width", pdfMode: "pages" };
 
 export const THEME_COLORS: Record<Theme, { bg: string; fg: string; link: string }> = {
   light: { bg: "#fbfaf7", fg: "#1d1d1f", link: "#6d28d9" },
@@ -117,6 +118,8 @@ export function SettingsPanel({ prefs, set, pdf, onClose }: { prefs: Prefs; set:
           ))}
         </div>
         {pdf ? <>
+          <label>Layout</label>
+          {seg("pdfMode", [["pages", "One page at a time"], ["scroll", "Scrolling"]])}
           <label>Fit</label>
           {seg("pdfFit", [["width", "Page width"], ["page", "Whole page"]])}
         </> : <>
@@ -135,8 +138,14 @@ export function SettingsPanel({ prefs, set, pdf, onClose }: { prefs: Prefs; set:
           <label>Text alignment</label>
           {seg("align", [["publisher", "Book's own"], ["justify", "Justified"], ["left", "Left"]])}
           <label>Layout</label>
-          {seg("layout", [["paged", "Pages"], ["scroll", "Scrolling"]])}
+          {seg("layout", [["paged", "Pages"], ["two", "Two pages"], ["scroll", "Scrolling"]])}
+          <p style={{ fontSize: 12, color: "var(--rd-muted)", marginTop: 6 }}>Two pages side by side when the window is wide enough.</p>
         </>}
+        <label>Turning pages</label>
+        <p style={{ fontSize: 13, color: "var(--rd-muted)", lineHeight: 1.6 }}>
+          Tap or click the left or right side of the page, swipe, use the arrow keys, Space or the mouse wheel. Tap the middle to show or hide the bars.
+          Select text to highlight it. Press F for full screen.
+        </p>
         <p style={{ fontSize: 12, color: "var(--rd-muted)", marginTop: 18 }}>These follow your account to your other devices.</p>
       </div>
     </div>

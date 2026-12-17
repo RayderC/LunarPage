@@ -20,7 +20,7 @@ const securityHeaders = [
       "img-src 'self' data: blob:",
       // SSE progress stream + API calls are same-origin; ws/wss for Next.js HMR in dev.
       `connect-src 'self'${isDev ? " wss: ws:" : ""}`,
-      "font-src 'self'",
+      "font-src 'self' data:",
       // The reader shows book pages in a frame from this site.
       "frame-src 'self'",
       "worker-src 'self' blob:",
