@@ -37,6 +37,8 @@ services:
 
 Open `http://<server>:7110`. The first visit makes the admin account. Accounts are only ever made by an admin.
 
+**Create the admin account before you put it on the internet.** Until one exists, whoever opens the site first becomes the admin.
+
 | Variable | Default | |
 |---|---|---|
 | `DATABASE_PATH` | `/config/lunarpage.db` | Covers are kept in `covers/` beside it |
