@@ -3,7 +3,6 @@ import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import Database from "better-sqlite3";
 import { zip, tmpDir, png } from "./helpers.mjs";
 
 const root = tmpDir("lp-lib");
