@@ -15,7 +15,7 @@ export function Cover({ book, className = "" }: { book: Pick<Book, "id" | "title
   return (
     <div className={`cover ${className}`}>
       {book.has_cover && !broken
-        ? <img src={`/api/cover/${book.id}?v=${book.cover_at}`} alt="" loading="lazy" onError={() => setBroken(true)} />
+        ? <img src={`/api/cover/${book.id}?v=${book.cover_at}&small=1`} alt="" loading="lazy" onError={() => setBroken(true)} />
         : <div className="cover-blank"><b>{book.title}</b>{book.author && <span>{book.author}</span>}</div>}
     </div>
   );

@@ -9,6 +9,7 @@ import fs from "fs";
 import path from "path";
 import type { NextApiRequest, NextApiResponse } from "next";
 import db, { COVERS_DIR } from "../../../../lib/db";
+import { smallName } from "../../../../lib/smallCover";
 import { requireUser, one } from "../../../../lib/opsApi";
 import { bookFor } from "../../../../lib/access";
 import { listBooks } from "../../../../lib/books";
@@ -84,7 +85,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       const dir = path.dirname(book.file_path);
       try { if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir); } catch { /* not empty or gone */ }
     }
-    if (book.cover) fs.rmSync(path.join(COVERS_DIR, path.basename(book.cover)), { force: true });
+    if (book.cover) for (const n of [path.basename(book.cover), smallName(path.basename(book.cover))]) fs.rmSync(path.join(COVERS_DIR, n), { force: true });
     db.prepare("DELETE FROM books WHERE id = ?").run(id);
     return res.json({ ok: true });
   }

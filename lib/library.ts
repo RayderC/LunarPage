@@ -6,6 +6,7 @@ import path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import db, { COVERS_DIR } from "./db";
+import { smallName } from "./smallCover";
 import { readEpub, countWords, cleanDate, displayAuthor } from "./epub";
 import { readEntry } from "./zip";
 
@@ -129,6 +130,7 @@ export function saveCover(bookId: number, data: Buffer, ext: string) {
   const name = `${bookId}${safeExt}`;
   fs.writeFileSync(path.join(COVERS_DIR, name), data);
   if (old && old !== name) fs.rmSync(path.join(COVERS_DIR, path.basename(old)), { force: true });
+  if (old) fs.rmSync(path.join(COVERS_DIR, smallName(path.basename(old))), { force: true });
   db.prepare("UPDATE books SET cover = ?, cover_at = ? WHERE id = ?").run(name, Date.now(), bookId);
 }
 

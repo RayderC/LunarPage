@@ -34,7 +34,9 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
-  serverExternalPackages: ["better-sqlite3", "yauzl", "undici"],
+  serverExternalPackages: ["better-sqlite3", "yauzl", "undici", "sharp"],
+  // sharp loads its image library from disk at run time, which the file tracer can't see.
+  outputFileTracingIncludes: { "/api/cover/*": ["./node_modules/@img/**/*"] },
   // Fix Turbopack workspace root detection when next is not at the filesystem root.
   turbopack: {
     root: path.resolve(__dirname),

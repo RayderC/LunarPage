@@ -19,6 +19,9 @@ export function sendFile(file: string, req: Request, opts: { type?: string; down
     "X-Content-Type-Options": "nosniff",
   });
   if (opts.download) headers.set("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(opts.download)}`);
+  // The browser's copy is still current (HTTP dates only go down to the second).
+  const since = Date.parse(req.headers.get("if-modified-since") ?? "");
+  if (!req.headers.has("range") && since >= Math.floor(st.mtimeMs / 1000) * 1000) return new Response(null, { status: 304, headers });
   const range = req.headers.get("range")?.match(/^bytes=(\d*)-(\d*)$/);
   if (range && (range[1] || range[2])) {
     let start = range[1] ? Number(range[1]) : st.size - Number(range[2]);
